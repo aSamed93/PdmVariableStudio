@@ -85,9 +85,21 @@ Araçlar menüsünden çağrıldığında ise komut verisi boş geliyor ve kod b
 **Kalan doğrulama:** vault kökü ve derin alt klasörlerde ayrıca deneyin; günlükteki adın sağ
 tıkladığınız klasör olduğunu görün.
 
-**Mevcut savunma:** Kod gelen numarayı kullanmadan önce gerçekten bir klasör nesnesine
-çözüyor; çözülemezse kullanıcıdan seçim istiyor. Yani yanlış bir DOSYA numarası gelirse
-sessizce yanlış klasör dışa aktarılmaz.
+**Düzeltme (eklenti sürümü 8):** Buradaki eski savunma — "numara önce klasör nesnesine
+çözülüyor, yanlış bir DOSYA numarası gelirse sessizce yanlış klasör açılmaz" — **geçerli
+değildi.** Dosya ve klasör numaraları ayrı sayaçlardır; 57 numaralı dosyaya sağ tıklanınca
+57 numaralı ilgisiz klasör de çözülüyordu. Yerel `API_GB.chm`'e göre `EdmCmd_Menu` için
+`mlObjectID1` dosya numarası (klasör seçiliyse 0), `mlObjectID2` klasör numarası,
+`mlObjectID3` seçimin üst klasörü, `mbsStrData1` ad, `mbsStrData2` tam yol. Yukarıdaki saha
+gözlemi (klasör menüsünde numaranın `mlObjectID1`'de gelmesi) bununla çelişiyor; bu yüzden
+eklenti artık önce **yoldan** çözüyor, numaraları yalnızca çözülen nesnenin adı seçimin
+adıyla tutarsa kullanıyor, aksi hâlde klasörü uygulamada soruyor. Günlükte her seçim için
+`Seçim verisi: id1=…, id2=…, id3=…, ad=…, yol=…` satırı yazılıyor.
+
+**Yeniden doğrulanacak (eklenti 8 yüklendikten sonra):** klasör ağacında klasöre, dosya
+listesinde dosyaya ve dosya listesinde alt klasöre sağ tıklayın; her birinde günlükteki
+`Seçili klasör (yoldan)` / `Seçili dosyanın klasörü (yoldan)` satırının doğru klasörü
+gösterdiğini görün.
 
 ---
 

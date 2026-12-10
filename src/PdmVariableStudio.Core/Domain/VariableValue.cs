@@ -80,6 +80,20 @@ public sealed class VariableValue : IEquatable<VariableValue>
 
     public static VariableValue Unparseable(string raw) => new(VariableValueKind.Unparseable, raw);
 
+    /// <summary>Okunamayan PDM değerinin ham metni; Excel'de de bu görünür.</summary>
+    public const string UnreadableMarker = "#PDM_READ_ERROR";
+
+    /// <summary>
+    /// PDM'den OKUNAMAYAN bir değer (COM hatası). <see cref="Empty"/> ile karıştırılmamalı:
+    /// boş sayılsaydı "dışa aktarımda boştu, şimdi de boş" denip başkasının gerçek değeri
+    /// güvenli değişiklik diye ezilirdi. Hiçbir değere eşit değildir (kendi işaretinden başka),
+    /// dolayısıyla karşılaştırmalar onu çakışma olarak görür.
+    /// </summary>
+    public static VariableValue Unreadable { get; } = new(VariableValueKind.Unparseable, UnreadableMarker);
+
+    public bool IsUnreadable =>
+        Kind == VariableValueKind.Unparseable && string.Equals(RawText, UnreadableMarker, StringComparison.Ordinal);
+
     // ------------------------------------------------------------------ oluşturma
 
     /// <summary>
@@ -92,14 +106,22 @@ public sealed class VariableValue : IEquatable<VariableValue>
     /// </param>
     /// <param name="type">Değişkenin vault'ta beyan edilen tipi.</param>
     /// <param name="culture">
-    /// Metin ayrıştırmasında invariant'tan SONRA denenecek kültür. <c>null</c> ise yalnızca
-    /// invariant denenir. Excel'den gelen METİN hücreleri için kullanıcının kültürü verilir.
+    /// Metin ayrıştırmasında kullanılacak kullanıcı kültürü. Sayılarda invariant'tan SONRA,
+    /// tarihlerde kesin ISO biçimlerinden sonra ama invariant'tan ÖNCE denenir (gerekçeler
+    /// <see cref="TryParseDecimal"/> ve <see cref="TryParseDate"/> içinde). <c>null</c> ise
+    /// yalnızca invariant denenir. Excel METİN hücreleri ve PDM'den metin olarak gelen
+    /// değerler için kullanıcının kültürü verilir.
     /// </param>
     public static VariableValue From(object? raw, PdmVariableType type, CultureInfo? culture = null)
     {
         if (raw is null || raw is DBNull)
         {
             return Empty;
+        }
+
+        if (raw is UnusableCellValue unusable)
+        {
+            return Unparseable(unusable.Display);
         }
 
         // Zaten tipli gelen değerler ayrıştırmaya hiç girmez. Excel'in gerçek sayı / tarih /
@@ -122,10 +144,21 @@ public sealed class VariableValue : IEquatable<VariableValue>
 
         if (IsNumericBox(raw))
         {
-            var asDecimal = Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+            // Excel'in sayısal hücresi double gelir ve decimal aralığını aşabilir (1e30, NaN).
+            // Convert.ToDecimal o zaman OverflowException atıp içe aktarmanın TAMAMINI
+            // düşürüyordu; tek bir hücre ayrıştırılamaz sayılmalı.
+            if (!TryToDecimal(raw, out var asDecimal))
+            {
+                return Unparseable(Convert.ToString(raw, CultureInfo.InvariantCulture) ?? string.Empty);
+            }
+
             return type switch
             {
-                PdmVariableType.Int => FromInt(decimal.ToInt64(decimal.Truncate(asDecimal))),
+                // Kesirli bir sayı tamsayı alanına KIRPILARAK yazılmaz: 12,7 → 12 sessiz bir veri
+                // kaybıydı. Metin yolu ("12,7") zaten reddediyordu; iki yol artık tutarlı.
+                PdmVariableType.Int => TryToInt64(asDecimal, out var asInt)
+                    ? FromInt(asInt)
+                    : Unparseable(asDecimal.ToString(CultureInfo.InvariantCulture)),
                 PdmVariableType.Float or PdmVariableType.None => FromFloat(asDecimal),
                 PdmVariableType.Bool => FromBool(asDecimal != 0m),
                 PdmVariableType.Date => FromOaDate((double)asDecimal),
@@ -316,6 +349,14 @@ public sealed class VariableValue : IEquatable<VariableValue>
 
     // ----------------------------------------------------------------- ayrıştırma
 
+    private static readonly string[] IsoDateFormats =
+    {
+        "yyyy-MM-dd",
+        "yyyy-MM-ddTHH:mm:ss",
+        "yyyy-MM-ddTHH:mm:ss.FFFFFFFK",
+        "yyyy-MM-dd HH:mm:ss",
+    };
+
     private static bool IsNumericBox(object raw) =>
         raw is byte or sbyte or short or ushort or int or uint or long or ulong
             or float or double or decimal;
@@ -347,14 +388,50 @@ public sealed class VariableValue : IEquatable<VariableValue>
 
         // "12,0" gibi tamsayıya denk gelen ondalıklı metinler kabul edilir; kullanıcı bir
         // tamsayı alanına 12,0 yazdığında bunu hata saymak gereksiz katılık olurdu.
-        if (TryParseDecimal(text, culture, out var asDecimal) && decimal.Truncate(asDecimal) == asDecimal)
+        if (TryParseDecimal(text, culture, out var asDecimal) && TryToInt64(asDecimal, out value))
         {
-            value = decimal.ToInt64(asDecimal);
             return true;
         }
 
         value = 0;
         return false;
+    }
+
+    private static bool TryToDecimal(object raw, out decimal value)
+    {
+        switch (raw)
+        {
+            case double d when double.IsNaN(d) || double.IsInfinity(d)
+                               || d >= (double)decimal.MaxValue || d <= (double)decimal.MinValue:
+            case float f when float.IsNaN(f) || float.IsInfinity(f)
+                              || f >= (float)decimal.MaxValue || f <= (float)decimal.MinValue:
+                value = 0m;
+                return false;
+        }
+
+        try
+        {
+            value = Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch (OverflowException)
+        {
+            value = 0m;
+            return false;
+        }
+    }
+
+    /// <summary>Yalnızca tam sayıya denk ve <see cref="long"/> aralığındaki değerleri kabul eder.</summary>
+    private static bool TryToInt64(decimal value, out long result)
+    {
+        if (decimal.Truncate(value) != value || value > long.MaxValue || value < long.MinValue)
+        {
+            result = 0;
+            return false;
+        }
+
+        result = decimal.ToInt64(value);
+        return true;
     }
 
     /// <summary>
@@ -416,15 +493,31 @@ public sealed class VariableValue : IEquatable<VariableValue>
         return false;
     }
 
+    /// <summary>
+    /// Tarih ayrıştırma. Deneme sırası kritiktir — <see cref="TryParseDecimal"/> ile aynı ders.
+    /// </summary>
+    /// <remarks>
+    /// İlk sürüm önce invariant kültürü deniyordu. Invariant AY önde okur: Türkçe yazılmış
+    /// <c>"05.03.2026"</c> (5 Mart) 3 Mayıs olarak PDM'ye yazılıyordu. Gün 12'den büyükse
+    /// invariant reddettiği için doğru çıkıyordu; hata yalnızca ayın ilk 12 gününde, sessizce
+    /// görülüyordu. Sıra: (1) kesin ISO biçimleri (saklama biçimi, belirsiz değil), (2) kullanıcının
+    /// kültürü, (3) ancak o da tutmazsa invariant.
+    /// </remarks>
     private static bool TryParseDate(string text, CultureInfo? culture, out DateTime value)
     {
-        if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out value))
+        if (DateTime.TryParseExact(text, IsoDateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out value))
         {
             value = value.Date;
             return true;
         }
 
         if (culture is not null && DateTime.TryParse(text, culture, DateTimeStyles.None, out value))
+        {
+            value = value.Date;
+            return true;
+        }
+
+        if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out value))
         {
             value = value.Date;
             return true;
@@ -443,4 +536,22 @@ public sealed class VariableValue : IEquatable<VariableValue>
         value = default;
         return false;
     }
+}
+
+/// <summary>
+/// Çalışma kitabında değer olarak KULLANILAMAYACAK bir hücre: formül hatası (<c>#REF!</c>) ya
+/// da hesaplanmış değeri kaydedilmemiş formül. <see cref="VariableValue.From"/> bunu her tipte
+/// ayrıştırılamaz sayar; metin değişkeninde bile geçerli bir değer olarak yazılmaz.
+/// </summary>
+public sealed class UnusableCellValue
+{
+    public UnusableCellValue(string display)
+    {
+        Display = display ?? string.Empty;
+    }
+
+    /// <summary>Önizlemede gösterilecek ham içerik.</summary>
+    public string Display { get; }
+
+    public override string ToString() => Display;
 }

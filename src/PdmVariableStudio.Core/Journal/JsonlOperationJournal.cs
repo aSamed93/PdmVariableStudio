@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading;
+using System.Linq;
 using System.Text;
 using PdmVariableStudio.Core.Abstractions;
 using PdmVariableStudio.Core.Domain;
@@ -228,14 +230,157 @@ public sealed class JsonlOperationJournal : IOperationJournal
             }
         }
 
-        // Yeniden eskiye. İndeks append-only olduğu için sondaki en yenidir.
-        var result = new List<ApplyOperation>(Math.Min(maxCount, order.Count));
-        for (var i = order.Count - 1; i >= 0 && result.Count < maxCount; i--)
+        // İndekste özeti OLMAYAN işlemler: özet yalnızca Complete() içinde yazılır. Süreç
+        // yazma sırasında öldüyse ya da özet satırı yazılamadıysa işlem dosyası diskte durur
+        // ama indeks onu bilmez — "niyet var, sonuç yok" kurtarma tasarımına tam da çökme
+        // durumunda ulaşılamazdı. Bu işlemler işlem dosyasının başlığından okunur ve
+        // "Yarım kaldı" olarak listelenir; geri alma önizlemesi güncel PDM değerine bakar.
+        var undoLinks = ReadUndoLinks(path);
+        foreach (var orphan in ReadUnindexedOperations(vault, operations))
         {
-            result.Add(operations[order[i]]);
+            if (undoLinks.TryGetValue(orphan.OperationId, out var undoneBy))
+            {
+                orphan.UndoneByOperationId = undoneBy;
+            }
+
+            operations[orphan.OperationId] = orphan;
+            order.Add(orphan.OperationId);
         }
 
-        return result;
+        // Yeniden eskiye, başlangıç zamanına göre. (Sıralama kararlı: aynı zamandakiler
+        // indeks sırasını korur.)
+        var sorted = order
+            .Select((id, index) => (Operation: operations[id], Index: index))
+            .OrderByDescending(x => x.Operation.UtcTimestamp)
+            .ThenByDescending(x => x.Index)
+            .Take(maxCount)
+            .Select(x => x.Operation)
+            .ToList();
+
+        return sorted;
+    }
+
+    private Dictionary<Guid, Guid> ReadUndoLinks(string indexPath)
+    {
+        var links = new Dictionary<Guid, Guid>();
+        foreach (var line in ReadLines(indexPath))
+        {
+            var record = FlatJson.TryParse(line);
+            if (record is not null && record.Text("t") == TypeUndoLink)
+            {
+                links[record.Guid("opId")] = record.Guid("undoneBy");
+            }
+        }
+
+        return links;
+    }
+
+    private IEnumerable<ApplyOperation> ReadUnindexedOperations(
+        VaultIdentity vault,
+        IReadOnlyDictionary<Guid, ApplyOperation> indexed)
+    {
+        var directory = Path.Combine(VaultDirectory(vault), OperationsFolder);
+        string[] files;
+        try
+        {
+            files = Directory.Exists(directory)
+                ? Directory.GetFiles(directory, "*.jsonl")
+                : Array.Empty<string>();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            yield break;
+        }
+
+        foreach (var file in files)
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out var id)
+                || indexed.ContainsKey(id))
+            {
+                continue;
+            }
+
+            var orphan = ReadOperationHeaderAndCounts(file);
+            if (orphan is not null && orphan.OperationId == id)
+            {
+                yield return orphan;
+            }
+        }
+    }
+
+    /// <summary>İndekste olmayan bir işlemin özetini işlem dosyasından çıkarır.</summary>
+    private static ApplyOperation? ReadOperationHeaderAndCounts(string path)
+    {
+        ApplyOperation? operation = null;
+        var pending = new Dictionary<string, ApplyOperationEntry>(StringComparer.Ordinal);
+        var files = new HashSet<string>(StringComparer.Ordinal);
+        var sawEnd = false;
+
+        foreach (var line in ReadLines(path))
+        {
+            var record = FlatJson.TryParse(line);
+            if (record is null)
+            {
+                continue;
+            }
+
+            switch (record.Text("t"))
+            {
+                case TypeHeader:
+                    operation = ReadHeader(record);
+                    break;
+
+                case TypeIntent when operation is not null:
+                {
+                    var entry = ReadIntent(record);
+                    pending[EntryKey(entry)] = entry;
+                    files.Add(entry.File.FileId.ToString(CultureInfo.InvariantCulture) + "|" +
+                              entry.File.FolderId.ToString(CultureInfo.InvariantCulture));
+                    break;
+                }
+
+                case TypeResult when operation is not null:
+                    if (pending.TryGetValue(ResultKey(record), out var done))
+                    {
+                        done.Result = ParseEnum(record.Text("r"), EntryResult.Unknown);
+                    }
+
+                    break;
+
+                case TypeEnd when operation is not null:
+                    operation.Outcome = ParseEnum(record.Text("outcome"), OperationOutcomeKind.Incomplete);
+                    operation.AppliedCount = record.Int("applied");
+                    operation.FailedCount = record.Int("failed");
+                    operation.SkippedCount = record.Int("skipped");
+                    operation.FileCount = record.Int("files");
+                    sawEnd = true;
+                    break;
+            }
+        }
+
+        if (operation is null)
+        {
+            return null;
+        }
+
+        if (!sawEnd)
+        {
+            operation.Outcome = OperationOutcomeKind.Incomplete;
+            operation.FileCount = files.Count;
+            foreach (var entry in pending.Values)
+            {
+                if (entry.Result == EntryResult.Applied)
+                {
+                    operation.AppliedCount++;
+                }
+                else if (entry.Result == EntryResult.Failed)
+                {
+                    operation.FailedCount++;
+                }
+            }
+        }
+
+        return operation;
     }
 
     public OperationOutcome<ApplyOperation> LoadOperation(VaultIdentity vault, Guid operationId)
@@ -443,15 +588,21 @@ public sealed class JsonlOperationJournal : IOperationJournal
                 Directory.CreateDirectory(directory!);
             }
 
-            using var stream = new FileStream(
-                path,
-                FileMode.Append,
-                FileAccess.Write,
-                FileShare.Read,
-                bufferSize: 4096,
-                FileOptions.WriteThrough);
+            using var stream = OpenForAppend(path);
 
-            var bytes = Encoding.UTF8.GetBytes(line + "\n");
+            // Önceki bir çökme dosyayı yarım satırla bırakmış olabilir. Doğrudan eklenirse yeni
+            // satır o yarım satırla birleşir ve İKİSİ birden okunamaz olurdu (indekste bu,
+            // sağlam bir işlemin geçmişten kaybolması demek). Önce satır sonu tamamlanır.
+            var needsNewline = false;
+            if (stream.Length > 0)
+            {
+                stream.Seek(-1, SeekOrigin.End);
+                needsNewline = stream.ReadByte() != '\n';
+            }
+
+            stream.Seek(0, SeekOrigin.End);
+
+            var bytes = Encoding.UTF8.GetBytes((needsNewline ? "\n" : string.Empty) + line + "\n");
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush(flushToDisk: true);
 
@@ -465,6 +616,41 @@ public sealed class JsonlOperationJournal : IOperationJournal
         {
             return OperationOutcome.Failure(IssueCode.JournalWriteFailed, exception.Message);
         }
+    }
+
+    /// <summary>
+    /// Ekleme için açar. Aynı dosyaya aynı anda yazan başka bir süreç (ortak günlük kökünde
+    /// başka bir kullanıcı, ya da ikinci bir pencere) paylaşım ihlali üretir; satır kısa bir
+    /// süre yeniden denenir. Süre dolarsa istisna çağırana gider ve JournalWriteFailed olur.
+    /// </summary>
+    private static FileStream OpenForAppend(string path)
+    {
+        const int Attempts = 20;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(
+                    path,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.Read,
+                    bufferSize: 4096,
+                    FileOptions.WriteThrough);
+            }
+            catch (IOException exception) when (attempt < Attempts && IsSharingViolation(exception))
+            {
+                Thread.Sleep(50);
+            }
+        }
+    }
+
+    private static bool IsSharingViolation(IOException exception)
+    {
+        // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        var code = exception.HResult & 0xFFFF;
+        return code is 32 or 33;
     }
 
     private static IEnumerable<string> ReadLines(string path)

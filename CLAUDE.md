@@ -95,6 +95,21 @@ Gerekçe (ilk sürüm her şeyi vault'a koyuyordu ve bu üç sorunu birden üret
 Bu ayrım ucuz oldu çünkü kod baştan böyle kurulmuştu: Explorer'dan **hiçbir COM nesnesi
 taşınmıyor**, yalnızca vault adı ve klasör numarası geçiyor.
 
+### Interop sürümü PDM ana sürümüyle değişir
+
+`EPDM.Interop.epdm` güçlü adlıdır ve derleme sürümü PDM ana sürümüyle değişir (PDM 2026
+istemcisinde 5.29.0.0). Derlenen kod o sürüme **tam** bağlanır; kurulum ise interop'u
+hedef makinedeki istemciden kopyalar. Sürümler farklıysa CLR yüklemeyi reddeder.
+
+- **Uygulama:** `App/InteropResolver.cs`, `Program.Main`'in ilk satırında kurulur ve interop'u
+  sürüme bakmadan exe klasöründen yükler (`Assembly.LoadFile`). Herhangi bir EPDM tipine
+  dokunan kod bu satırdan ÖNCE çalışmamalı. Gecikmeli imzalı sahte bir 5.30 interop'la
+  denendi: işleyici olmadan `FileLoadException`, işleyiciyle COM çağrısı geçiyor.
+- **Eklenti: AÇIK SORUN.** `IEdmAddIn5` uygulayan tip yüklenirken interop gerekir;
+  `AssemblyResolve` o ana kadar kurulamaz. Eklenti, vault'a birlikte yüklenen interop'la
+  aynı sürüme karşı derlenmiş olmalı. Çözüm adayları (ör. `EmbedInteropTypes`) gerçek
+  vault'ta denenmeden uygulanmamalı.
+
 ```
 src/PdmVariableStudio.Core     alan modelleri, diff motoru, workbook sözleşmesi,
                                işlem günlüğü, akış servisleri  — INTEROP YOK, WPF YOK
@@ -263,6 +278,24 @@ her giriş noktası bu yüzden kendi `try/catch`'i içinde ve hatayı `AddInLog`
 İlk sürümde invariant kültür `AllowThousands` ile deneniyordu ve Türkçe yazılmış `"12,4"`
 değeri `124` olarak ayrıştırılıyordu — sessiz ve on kat büyük bir veri bozulması.
 Nöbetçi testler `tests/Diff/RegressionTests.cs` içinde; bu sırayı değiştirmeyin.
+
+Tarihte ders aynı, sıra farklı: `TryParseDate` önce kesin ISO biçimlerini, sonra
+**kullanıcının kültürünü**, en son invariant'ı dener. Invariant ay önde okur; ilk sürümde önce
+o denendiği için Türkçe `"05.03.2026"` 3 Mayıs oluyordu (yalnızca ayın ilk 12 gününde).
+Nöbetçiler `tests/Diff/DataIntegrityRegressionTests.cs` içinde.
+
+### Okunamayan değer boş DEĞİLDİR
+
+`PdmVariableReader` COM hatasında `VariableValue.Unreadable` döndürür, `Empty` değil. Boş
+sayılırsa "dışa aktarımda boştu, şimdi de boş" denip gerçek değer güvenli değişiklik diye
+ezilir. `ThreeWayDiffEngine.Classify` okunamayan güncel değeri çakışma, `UndoService.Evaluate`
+kullanılamaz sayar. Kartta olmayan değişken COM hatası değil, `GetVar`'ın `false` dönmesidir.
+
+### Seçim uygulama başında dondurulur
+
+`ApplyService.Apply` seçili hücreleri bir kez alır (`SnapshotSelection`) ve yeniden doğrulamada
+da yazmada da yalnızca o kümeyi kullanır. `CellChange.IsSelected` arayüz thread'inden
+yazılır; yazma döngüsünde yeniden okumak, yeniden doğrulanmamış bir hücreyi yazmak demekti.
 
 ### Çalışma kitabı kullanıcı tarafından bozulmuş olabilir
 

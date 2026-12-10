@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using PdmVariableStudio.Core.Abstractions;
 using PdmVariableStudio.Core.Diff;
@@ -121,7 +122,13 @@ public sealed class ApplyService
         // İlk seçim yalnızca "uygulanacak bir şey var mı" sorusunu yanıtlar; bulguları
         // atılıyor, çünkü yeniden doğrulamadan sonraki seçim aynı bulguları tekrar üretecek
         // ve ikisini birleştirmek kullanıcıya her uyarıyı iki kez gösterirdi.
-        var plans = SelectApplicablePlans(changeSet, options, new List<ValidationIssue>());
+        // Seçim BİR KEZ, burada dondurulur. Arayüz uygulama sürerken onay kutularını
+        // değiştirebilir (IsSelected başka bir thread'den yazılıyor); seçim yazma döngüsünde
+        // yeniden okunsaydı, sonradan işaretlenen bir hücre yeniden doğrulamaya hiç girmeden
+        // PDM'ye yazılır — başkasının değerini ezer ve günlüğe bayat PreviousValue bırakırdı.
+        var selection = SnapshotSelection(changeSet);
+
+        var plans = SelectApplicablePlans(changeSet, options, new List<ValidationIssue>(), selection);
 
         if (plans.Count == 0)
         {
@@ -131,10 +138,10 @@ public sealed class ApplyService
 
         // --- 1. adım: yeniden doğrulama ---
         progress?.Report(ApplyProgress.Revalidating());
-        RevalidateAgainstCurrentValues(changeSet, plans, cancellationToken);
+        RevalidateAgainstCurrentValues(changeSet, plans, selection, cancellationToken);
 
         var issues = new List<ValidationIssue>();
-        plans = SelectApplicablePlans(changeSet, options, issues);
+        plans = SelectApplicablePlans(changeSet, options, issues, selection);
 
         if (plans.Count == 0)
         {
@@ -181,14 +188,14 @@ public sealed class ApplyService
                 // İptal YALNIZCA dosya sınırında dinlenir. Devam eden bir Flush yarıda
                 // kesilemez; kesilmesi dosyayı belirsiz durumda bırakırdı.
                 cancelled = true;
-                MarkRemainingSkipped(plans, i, operation);
+                MarkRemainingSkipped(plans, i, operation, selection);
                 break;
             }
 
             var plan = plans[i];
             progress?.Report(ApplyProgress.Writing(i + 1, plans.Count, plan.File.FileName));
 
-            ApplyFile(plan, operation, options);
+            ApplyFile(plan, operation, options, selection, issues);
         }
 
         // --- 4. adım: kapat ---
@@ -203,9 +210,24 @@ public sealed class ApplyService
             issues.Add(ValidationIssue.Warning(IssueCode.JournalWriteFailed, operation.OperationId.ToString("D")));
         }
 
-        if (options.OperationType == OperationType.Undo && options.UndoesOperationId != Guid.Empty)
+        // Asıl işlem YALNIZCA tamamen geri alındıysa "geri alındı" diye bağlanır. Bağlantı
+        // önizlemeyi kalıcı olarak kapatır (AlreadyReverted); başarısız, kısmi ya da iptal
+        // edilmiş bir geri almadan sonra bağlanırsa geri alınmamış hücreler bir daha geri
+        // alınamazdı. Bağlanmadığında yeniden önizleme doğru karar verir: geri alınmışlar
+        // C == A (zaten geri alınmış), kalanlar C == B (güvenli).
+        if (options.OperationType == OperationType.Undo
+            && options.UndoesOperationId != Guid.Empty
+            && operation.Outcome == OperationOutcomeKind.Success
+            && operation.SkippedCount == 0)
         {
-            _journal.LinkUndo(options.UndoesOperationId, operation.OperationId);
+            var link = _journal.LinkUndo(options.UndoesOperationId, operation.OperationId);
+            if (link.IsFailure)
+            {
+                // Değişiklik geri alındı; yalnızca bağlantı yazılamadı. İşlem geçmişte geri
+                // alınmamış görünür, yeni bir önizleme her hücre için "zaten geri alınmış" der.
+                _log.Error($"Geri alma bağlantısı yazılamadı: {link.TechnicalDetail}");
+                issues.Add(ValidationIssue.Warning(IssueCode.JournalWriteFailed, operation.OperationId.ToString("D")));
+            }
         }
 
         _log.Info($"İşlem {operation.OperationId:D} bitti: {operation.OutcomeText}, " +
@@ -217,9 +239,14 @@ public sealed class ApplyService
 
     // ------------------------------------------------------------- dosya işlemi
 
-    private void ApplyFile(FileApplyPlan plan, ApplyOperation operation, ApplyOptions options)
+    private void ApplyFile(
+        FileApplyPlan plan,
+        ApplyOperation operation,
+        ApplyOptions options,
+        ISet<CellChange> selection,
+        List<ValidationIssue> issues)
     {
-        var cells = SelectedApplicableCells(plan);
+        var cells = SelectedApplicableCells(plan, selection);
         if (cells.Count == 0)
         {
             return;
@@ -248,9 +275,28 @@ public sealed class ApplyService
                 cell.Requested,
                 fileVersion: 0);
 
+            var intent = _journal.WriteIntent(operation.OperationId, entry);
+            if (intent.IsFailure)
+            {
+                // Niyet satırı diske inmediyse bu dosyaya YAZILMAZ: kaydı olmayan bir değişiklik
+                // geri alınamaz ("günlük yoksa yazma yok"). Disk dolması ya da günlük
+                // paylaşımının Begin'den sonra kopması böyle görünür.
+                _log.Error($"{plan.File}: niyet satırı yazılamadı, dosya atlandı: {intent.TechnicalDetail}");
+
+                // Niyeti yazılmış olanlar için sonuç satırı denenir ki Undo onları "belirsiz"
+                // saymasın; yazılamazsa da güncel değer bakışı doğru karar verir (C == A).
+                for (var k = 0; k < entries.Count; k++)
+                {
+                    RecordFailure(cells[k], entries[k], operation, IssueCode.JournalWriteFailed, intent.TechnicalDetail);
+                }
+
+                FailAll(cells.Skip(entries.Count).ToList(), operation, IssueCode.JournalWriteFailed, intent.TechnicalDetail);
+                RollbackCheckout(plan);
+                return;
+            }
+
             operation.Entries.Add(entry);
             entries.Add(entry);
-            _journal.WriteIntent(operation.OperationId, entry);
         }
 
         // 3c. yazma
@@ -286,6 +332,7 @@ public sealed class ApplyService
                 // Değerler yazıldı; yalnızca iade edilemedi. Bu bir veri sorunu değil, bir
                 // operasyon sorunu: kullanıcıya söylenir, hücreler başarılı kalır.
                 _log.Warn($"{plan.File}: check-in başarısız ({checkIn.Code}). Dosya çekili kaldı.");
+                issues.Add(ValidationIssue.Warning(IssueCode.CheckInFailed, plan.File.FileName));
             }
         }
     }
@@ -392,6 +439,7 @@ public sealed class ApplyService
     private void RevalidateAgainstCurrentValues(
         ChangeSet changeSet,
         IReadOnlyList<FileApplyPlan> plans,
+        ISet<CellChange> selection,
         CancellationToken cancellationToken)
     {
         var variables = CollectVariables(changeSet);
@@ -403,7 +451,7 @@ public sealed class ApplyService
             var fresh = _reader.ReadSnapshot(plan.File, variables);
             if (fresh.IsFailure)
             {
-                foreach (var cell in SelectedApplicableCells(plan))
+                foreach (var cell in SelectedApplicableCells(plan, selection))
                 {
                     cell.DemoteToConflict(cell.Current, fresh.Code);
                 }
@@ -411,7 +459,7 @@ public sealed class ApplyService
                 continue;
             }
 
-            foreach (var cell in SelectedApplicableCells(plan))
+            foreach (var cell in SelectedApplicableCells(plan, selection))
             {
                 var current = fresh.Value.ValueAt(cell.Coordinate);
 
@@ -447,13 +495,14 @@ public sealed class ApplyService
     private static List<FileApplyPlan> SelectApplicablePlans(
         ChangeSet changeSet,
         ApplyOptions options,
-        List<ValidationIssue> issues)
+        List<ValidationIssue> issues,
+        ISet<CellChange> selection)
     {
         var plans = new List<FileApplyPlan>();
 
         foreach (var plan in changeSet.FilePlans)
         {
-            if (SelectedApplicableCells(plan).Count == 0)
+            if (SelectedApplicableCells(plan, selection).Count == 0)
             {
                 continue;
             }
@@ -478,13 +527,37 @@ public sealed class ApplyService
         return plans;
     }
 
-    private static List<CellChange> SelectedApplicableCells(FileApplyPlan plan)
+    private static HashSet<CellChange> SnapshotSelection(ChangeSet changeSet)
+    {
+        // Referans eşitliği: CellChange'in kendi eşitliği ne olursa olsun, dondurulan
+        // tam olarak bu nesnelerdir.
+        var selection = new HashSet<CellChange>(ReferenceEqualityComparer.Instance);
+
+        foreach (var plan in changeSet.FilePlans)
+        {
+            foreach (var cell in plan.Cells)
+            {
+                if (cell.IsSelected && cell.CanApply)
+                {
+                    selection.Add(cell);
+                }
+            }
+        }
+
+        return selection;
+    }
+
+    /// <summary>
+    /// Dondurulmuş seçimdeki ve HÂLÂ uygulanabilir hücreler (yeniden doğrulama bir hücreyi
+    /// çakışmaya çevirmiş olabilir). <see cref="CellChange.IsSelected"/> burada okunmaz.
+    /// </summary>
+    private static List<CellChange> SelectedApplicableCells(FileApplyPlan plan, ISet<CellChange> selection)
     {
         var cells = new List<CellChange>();
 
         foreach (var cell in plan.Cells)
         {
-            if (cell.IsSelected && cell.CanApply)
+            if (selection.Contains(cell) && cell.CanApply)
             {
                 cells.Add(cell);
             }
@@ -493,11 +566,15 @@ public sealed class ApplyService
         return cells;
     }
 
-    private static void MarkRemainingSkipped(IReadOnlyList<FileApplyPlan> plans, int fromIndex, ApplyOperation operation)
+    private static void MarkRemainingSkipped(
+        IReadOnlyList<FileApplyPlan> plans,
+        int fromIndex,
+        ApplyOperation operation,
+        ISet<CellChange> selection)
     {
         for (var i = fromIndex; i < plans.Count; i++)
         {
-            foreach (var cell in SelectedApplicableCells(plans[i]))
+            foreach (var cell in SelectedApplicableCells(plans[i], selection))
             {
                 cell.MarkSkipped(IssueCode.Cancelled);
                 operation.SkippedCount++;
@@ -552,4 +629,14 @@ public sealed class ApplyProgress
 
     public string Describe() =>
         Total > 0 ? $"{Stage}: {Current} / {Total}  ({FileName})" : Stage;
+}
+
+/// <summary>Nesne kimliğiyle karşılaştırır (net481'de BCL'deki karşılığı yok).</summary>
+internal sealed class ReferenceEqualityComparer : IEqualityComparer<object>
+{
+    public static ReferenceEqualityComparer Instance { get; } = new();
+
+    public new bool Equals(object? x, object? y) => ReferenceEquals(x, y);
+
+    public int GetHashCode(object obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
 }

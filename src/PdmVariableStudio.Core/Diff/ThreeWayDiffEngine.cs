@@ -113,6 +113,13 @@ public static class ThreeWayDiffEngine
             return ChangeStatus.Unchanged;
         }
 
+        // PDM'deki güncel değer okunamadı: ne olduğunu bilmeden yazmak üç değerli kontrolün
+        // tam olarak engellemek için var olduğu şey. SafeChange/AlreadyApplied'dan ÖNCE.
+        if (current.IsUnreadable)
+        {
+            return ChangeStatus.Conflict;
+        }
+
         // Case D - istenen değer PDM'de zaten var. SafeChange kontrolünden ÖNCE gelmeli.
         if (requested.Equals(current))
         {

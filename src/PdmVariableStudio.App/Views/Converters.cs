@@ -73,6 +73,23 @@ internal sealed class InverseBooleanToVisibilityConverter : IValueConverter
 }
 
 /// <summary>
+/// Satır onay kutusunun etkinliği: <c>[0]</c> satır seçilebilir mi, <c>[1]</c> pencere meşgul mü.
+/// </summary>
+/// <remarks>
+/// Uygulama ya da geri alma sürerken seçim değiştirilemez. Yazma, seçimi başlangıçta dondurur
+/// (bkz. <c>ApplyService.SnapshotSelection</c>); sonradan işaretlenen bir kutu yazılmaz ama
+/// ekranda "seçili" görünürdü — kullanıcı neyin uygulandığını yanlış okurdu.
+/// </remarks>
+internal sealed class SelectableWhenIdleConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture) =>
+        values.Length >= 2 && values[0] is true && values[1] is false;
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+}
+
+/// <summary>
 /// Sayıyı adıyla birlikte yazar: <c>ConverterParameter='çakışma|conflict|conflicts'</c> →
 /// "3 çakışma" / "1 conflict" / "3 conflicts".
 /// </summary>

@@ -203,6 +203,12 @@ public sealed class UndoService
 
         var current = snapshot.ValueAt(entry.Coordinate);
 
+        // Güncel değer okunamadı: C bilinmeden C == B / C == A kararı verilemez.
+        if (current.IsUnreadable)
+        {
+            return new UndoCandidate(entry, current, UndoStatus.Unavailable, IssueCode.ValueUnreadable);
+        }
+
         // Hiç uygulanmamış kayıtlar geri alınmaz.
         if (entry.Result == EntryResult.Failed || entry.Result == EntryResult.Skipped)
         {
