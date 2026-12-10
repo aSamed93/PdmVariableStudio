@@ -694,14 +694,29 @@ public sealed class WorkbookReader
 
         if (type == CellValues.Error)
         {
-            // #REF! / #DIV/0! gibi bir formül hatası. Metin olarak taşınır ve tip dönüşümünde
-            // ayrıştırılamaz olarak işaretlenir; sessizce boşa çevrilmesi veri kaybı olurdu.
-            return cell.CellValue?.InnerText ?? "#ERROR";
+            // #REF! / #DIV/0! gibi bir formül hatası. Düz metin olarak taşınsaydı METİN
+            // değişkeninde geçerli bir değer sayılıp "#REF!" PDM'ye yazılırdı; boşa çevrilmesi
+            // ise "değeri temizle" demek olurdu. İkisi de veri kaybı: ayrıştırılamaz işaretlenir.
+            return new UnusableCellValue(cell.CellValue?.InnerText ?? "#ERROR");
+        }
+
+        if (type == CellValues.String)
+        {
+            // t="str": formülün METİN sonucu. Sayı ayrıştırmasına GİRMEZ — "00123" gibi bir
+            // parça kodu (=METNEÇEVİR(...), ="00"&A2) aksi hâlde 123 olarak okunuyordu.
+            return cell.CellValue?.InnerText ?? string.Empty;
         }
 
         var text = cell.CellValue?.InnerText;
         if (string.IsNullOrEmpty(text))
         {
+            // Hesaplanmış değeri kaydedilmemiş bir formül (Excel dışı araçlar böyle yazabilir).
+            // Boş saymak "PDM değerini temizle" demek olurdu; değerin ne olduğunu bilmiyoruz.
+            if (cell.CellFormula is not null)
+            {
+                return new UnusableCellValue("=" + cell.CellFormula.Text);
+            }
+
             return null;
         }
 

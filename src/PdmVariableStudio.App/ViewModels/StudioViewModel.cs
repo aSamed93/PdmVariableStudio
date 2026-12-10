@@ -486,6 +486,15 @@ internal sealed class StudioViewModel : ObservableObject, IDisposable
         {
             if (Set(ref _selectedOperation, value))
             {
+                // Önizleme seçili işleme AİTTİR. Seçim değişince eski önizleme düşürülür;
+                // aksi hâlde X'in önizlemesi açıkken Y seçilip "Geri Al"a basılınca X geri
+                // alınıyordu.
+                if (_undoPreview is not null
+                    && _undoPreview.Operation.OperationId != value?.Operation.OperationId)
+                {
+                    ClearUndoPreview();
+                }
+
                 RaiseCommandStates();
             }
         }
@@ -1593,6 +1602,12 @@ internal sealed class StudioViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            // Önizleme hazırlanırken seçim değiştiyse bu önizleme artık seçili işleme ait değil.
+            if (SelectedOperation?.Operation.OperationId != operationId)
+            {
+                return;
+            }
+
             _undoPreview = outcome.Value;
 
             UndoRows.Clear();
@@ -1628,11 +1643,23 @@ internal sealed class StudioViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool CanApplyUndo() => !IsBusy && _undoPreview is not null && _undoPreview.SafeCount > 0;
+    private bool CanApplyUndo() =>
+        !IsBusy
+        && _undoPreview is not null
+        && _undoPreview.SafeCount > 0
+        && _undoPreview.Operation.OperationId == SelectedOperation?.Operation.OperationId;
+
+    private void ClearUndoPreview()
+    {
+        _undoPreview = null;
+        UndoRows.Clear();
+        RaiseAll(nameof(HasUndoPreview), nameof(UndoSafeCount), nameof(UndoConflictCount),
+            nameof(UndoUnavailableCount), nameof(UndoPreviewData));
+    }
 
     private async Task ApplyUndoAsync()
     {
-        if (_undoService is null || _undoPreview is null)
+        if (_undoService is null || _undoPreview is null || !CanApplyUndo())
         {
             return;
         }
@@ -1664,10 +1691,7 @@ internal sealed class StudioViewModel : ObservableObject, IDisposable
                     $"{Loc.N(outcome.Value.AppliedCount, "değer", "value", "values")} undone, " +
                     $"{outcome.Value.FailedCount} failed.");
 
-            _undoPreview = null;
-            UndoRows.Clear();
-            RaiseAll(nameof(HasUndoPreview), nameof(UndoSafeCount), nameof(UndoConflictCount),
-                nameof(UndoUnavailableCount), nameof(UndoPreviewData));
+            ClearUndoPreview();
 
             await LoadOperationsAsync();
         }

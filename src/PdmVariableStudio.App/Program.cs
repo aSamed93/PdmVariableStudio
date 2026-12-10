@@ -41,6 +41,10 @@ internal static class Program
     {
         var log = new StudioLog();
 
+        // PDM interop'u sürüm farkına rağmen yüklenebilsin: herhangi bir EPDM tipine
+        // dokunulmadan önce kurulmalı (bkz. InteropResolver).
+        InteropResolver.Install(log);
+
         // Arayüz dışındaki çökmeler. DispatcherUnhandledException yalnızca UI thread'ini
         // görür; PDM çalışma kuyruğu, thread havuzu ya da sonlandırıcı thread'inden sızan
         // bir istisna buradan geçmeden süreci düşürür ve günlükte HİÇ iz bırakmazdı

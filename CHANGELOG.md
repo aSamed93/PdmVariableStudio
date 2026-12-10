@@ -6,6 +6,42 @@ yeniden yüklemek gereken sürümler **(eklenti güncellendi)** ile işaretlenir
 
 ## [Yayımlanmadı]
 
+### Düzeltildi
+- **Uygulama, geliştirme makinesindekinden farklı PDM sürümünde açılmıyordu.** Exe,
+  derlendiği istemcinin `EPDM.Interop.epdm` sürümüne (ör. 5.29.0.0) tam sürümle bağlıydı;
+  kurulum ise interop'u müşterinin kendi PDM istemcisinden kopyalıyor. Sürümler farklıysa
+  ilk PDM çağrısı `FileLoadException` ile düşerdi. Uygulama artık interop'u sürüme bakmadan
+  kendi klasöründen yükler (`App/InteropResolver.cs`). **Eklenti için bu sorun hâlâ açık:**
+  eklentiyi derlendiği PDM sürümünün interop'uyla birlikte vault'a yükleyin.
+- **Türkçe yazılmış tarihlerde gün ile ay yer değiştiriyordu.** Excel'de metin olarak
+  girilmiş `05.03.2026` 3 Mayıs olarak yazılıyordu (yalnızca ayın ilk 12 gününde). Tarihler
+  artık önce ISO, sonra kullanıcının bölge ayarı, en son invariant kültürle okunur. PDM'den
+  metin olarak gelen değerler de istemcinin bölge ayarıyla okunur.
+- **Formül sonucu metinlerde baştaki sıfırlar kayboluyordu** (`="00"&A2` → `123`). Formül
+  hatası (`#REF!`) ve hesaplanmış değeri olmayan formül artık metin değişkeninde bile
+  yazılmaz; önizlemede doğrulama hatası olarak görünür.
+- **PDM'den okunamayan bir değer "boş" sayılıyordu.** Dışa aktarımda boş olan bir alan
+  okunamayınca değişmemiş sanılıp gerçek değer eziliyordu; geri almada da aynı yanılgı
+  vardı. Okunamayan değer artık çakışmadır; geri almada "Değer okunamadı" ile kullanılamaz.
+- **Uygula sürerken işaretlenen hücre yeniden doğrulanmadan yazılıyordu.** Seçim uygulama
+  başında dondurulur; onay kutuları işlem sürerken kilitlidir.
+- **Geri alma, önizlemesi açık kalan başka bir işlemi geri alabiliyordu.** Önizleme seçili
+  işleme bağlandı; seçim değişince düşürülür.
+- **Dosyaya sağ tıklanınca ilgisiz bir klasör açılabiliyordu (eklenti güncellendi).** Dosya
+  numarası klasör numarası diye deneniyordu. Klasör artık seçimin yolundan, olmazsa adla
+  doğrulanmış numaradan çözülür; doğrulanamazsa uygulama klasörü sorar. Eklenti sürümü 8.
+- **Başarısız ya da yarım kalan geri alma, işlemi "geri alındı" diye işaretliyordu** ve bir
+  daha denenemiyordu. Bağlantı artık yalnızca tam başarıda yazılır.
+- **Günlüğe niyet satırı yazılamasa da PDM'ye yazılıyordu.** Artık o dosya atlanır ve
+  check-out geri alınır.
+- **Çöken bir işlem geçmişte hiç görünmüyordu**, dolayısıyla geri alınamıyordu. İndekste
+  özeti olmayan işlemler işlem dosyasından okunup "Yarım kaldı" olarak listelenir. İndeksin
+  sonunda yarım kalmış satır artık sonraki işlemi bozmaz; aynı anda yazan iki süreç kısa bir
+  yeniden denemeyle sıraya girer.
+- **Excel'de aşırı büyük sayı (`1e30`) tüm içe aktarmayı düşürüyordu**; tamsayı alanındaki
+  kesirli sayı (`12.7`) sessizce `12`'ye kırpılıyordu. İkisi de artık doğrulama hatası.
+- **Check-in hatası yalnızca günlüğe yazılıyordu**; artık kullanıcıya uyarı olarak gösterilir.
+
 ## [1.3.0] — 2026-09-30
 
 ### Eklendi

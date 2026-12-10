@@ -50,6 +50,7 @@ public enum IssueCode
 
     // ---- altyapı ----
     PdmApiError,
+    ValueUnreadable,
     JournalWriteFailed,
     Cancelled,
     Unexpected,
@@ -83,6 +84,7 @@ public static class IssueText
         IssueCode.FolderNotFound => Loc.T("Klasör bulunamadı", "Folder not found"),
         IssueCode.VariableNotFound => Loc.T("Değişken bulunamadı", "Variable not found"),
         IssueCode.ConfigurationNotFound => Loc.T("Konfigürasyon bulunamadı", "Configuration not found"),
+        IssueCode.ValueUnreadable => Loc.T("Değer okunamadı", "Value could not be read"),
         IssueCode.PermissionDenied => Loc.T("Yetki yok", "Permission denied"),
         IssueCode.LockedByOtherUser => Loc.T("Başkası tarafından çekili", "Checked out by another user"),
         IssueCode.CheckoutRequired => Loc.T("Check-out gerekli", "Check-out required"),
@@ -177,6 +179,9 @@ public static class IssueText
         IssueCode.ConfigurationNotFound => Loc.T(
             "Konfigürasyon dosyada artık yok; dışa aktarımdan sonra kaldırılmış olabilir.",
             "The configuration no longer exists in the file; it may have been removed since the export."),
+        IssueCode.ValueUnreadable => Loc.T(
+            "PDM'deki güncel değer okunamadı. Ne olduğu bilinmeden yazmak başkasının değerini ezebileceği için bu hücreye dokunulmadı. Bir süre sonra yeniden deneyin; sürerse ayrıntı günlükte.",
+            "The current value in PDM could not be read. Writing without knowing it could overwrite someone else's value, so this cell was left untouched. Try again later; if it persists, see the log for details."),
         IssueCode.PermissionDenied => Loc.T(
             "Bu klasörde dosya kartı değiştirme yetkiniz yok. Yönetici ile görüşün.",
             "You do not have permission to modify data cards in this folder. Contact your administrator."),

@@ -22,6 +22,7 @@
             <views:TextToVisibilityConverter x:Key="TextToVisibility" />
             <views:CountNounConverter x:Key="CountNoun" />
             <views:InverseBooleanToVisibilityConverter x:Key="InverseBoolToVisibility" />
+            <views:SelectableWhenIdleConverter x:Key="SelectableWhenIdle" />
             <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
 
             <!-- Durum hücresi: renk + simge + metin birlikte. -->
@@ -317,11 +318,17 @@
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
-                                                  IsEnabled="{Binding CanSelect}"
                                                   HorizontalAlignment="Center"
                                                   Margin="0"
                                                   Checked="OnRowCheckChanged"
-                                                  Unchecked="OnRowCheckChanged" />
+                                                  Unchecked="OnRowCheckChanged">
+                                            <CheckBox.IsEnabled>
+                                                <MultiBinding Converter="{StaticResource SelectableWhenIdle}">
+                                                    <Binding Path="CanSelect" />
+                                                    <Binding Path="DataContext.IsBusy" RelativeSource="{RelativeSource AncestorType=DataGrid}" />
+                                                </MultiBinding>
+                                            </CheckBox.IsEnabled>
+                                        </CheckBox>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
@@ -457,8 +464,14 @@
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
-                                                  IsEnabled="{Binding CanSelect}"
-                                                  HorizontalAlignment="Center" Margin="0" />
+                                                  HorizontalAlignment="Center" Margin="0">
+                                            <CheckBox.IsEnabled>
+                                                <MultiBinding Converter="{StaticResource SelectableWhenIdle}">
+                                                    <Binding Path="CanSelect" />
+                                                    <Binding Path="DataContext.IsBusy" RelativeSource="{RelativeSource AncestorType=DataGrid}" />
+                                                </MultiBinding>
+                                            </CheckBox.IsEnabled>
+                                        </CheckBox>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>

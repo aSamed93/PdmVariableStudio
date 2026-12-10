@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -167,16 +168,22 @@ internal sealed class PdmVariableReader : IPdmVariableReader
             // GetVar false döndüğünde değer YOK demektir; bu bir hata değil. Boş bir kart
             // alanı ile okunamayan bir alanı karıştırmamak önemli: ilki normal, ikincisi
             // aşağıdaki catch bloğuna düşer.
-            return found ? VariableValue.From(raw, variable.DataType) : VariableValue.Empty;
+            // Değer metin olarak gelirse (ör. "05.03.2026", "12,4") istemcinin bölge ayarıyla
+            // biçimlenmiştir; kültürsüz okumak tarihte gün/ay, ondalıkta binlik karışıklığı
+            // üretirdi.
+            return found ? VariableValue.From(raw, variable.DataType, CultureInfo.CurrentCulture) : VariableValue.Empty;
         }
         catch (COMException exception)
         {
-            // Değişken bu kartta tanımlı olmayabilir. Yaygın ve normal bir durum; dosyanın
-            // geri kalanının okunmasını engellemez.
+            // Kartta olmayan bir değişken burada değil, GetVar'ın false dönmesiyle görülür
+            // (yukarıda, Empty). Buraya düşen gerçek bir okuma hatasıdır. EMPTY DÖNÜLMEZ: boş
+            // sayılsaydı "dışa aktarımda boştu, şimdi de boş" denip gerçek değer güvenli
+            // değişiklik diye ezilirdi; geri almada da C == A/B kontrolü yanılırdı.
+            // Dosyanın geri kalanının okunması sürer.
             _log.Warn($"'{variable.Name}' okunamadı (konfig '{configuration}'): " +
                       PdmErrorTranslator.Describe(exception, _vault));
 
-            return VariableValue.Empty;
+            return VariableValue.Unreadable;
         }
     }
 

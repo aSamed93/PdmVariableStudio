@@ -62,7 +62,7 @@ public sealed class VariableStudioAddIn : IEdmAddIn5
             // 5: uygulamaya ön plan hakkı devrediliyor (pencere arkada açılıyordu).
             // 6: gerekli PDM sürümü 33.5'ten 30.0'a indirildi (aşağıda).
             // 7: İngilizce desteği; metinlerin dili kayıt defterinden seçiliyor (AddInText).
-            addInInfo.mlAddInVersion = 7;
+            addInInfo.mlAddInVersion = 8;
 
             // En düşük desteklenen istemci: SOLIDWORKS PDM Professional 2022 (= 30.0).
             // Geliştirme ve doğrulama 2025 (33.5) üzerinde yapıldı; kullanılan API'lerin
@@ -284,10 +284,18 @@ public sealed class VariableStudioAddIn : IEdmAddIn5
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Komut hem klasör ağacından hem dosya listesinden hem de Araçlar menüsünden gelebilir;
-    /// üçünde de <c>EdmCmdData</c> farklı doluyor. Bu yüzden gelen her kimlik önce klasör
-    /// olarak, olmazsa dosya olarak çözülüyor; dosyaysa <b>bulunduğu klasör</b> kullanılıyor
-    /// (kullanıcı bir dosyaya sağ tıkladıysa niyeti o klasörle çalışmaktır).
+    /// Komut hem klasör ağacından hem dosya listesinden hem de Araçlar menüsünden gelebilir.
+    /// Kullanıcı bir dosyaya sağ tıkladıysa niyeti o dosyanın bulunduğu klasörle çalışmaktır.
+    /// </para>
+    /// <para>
+    /// <b>Önce YOL kullanılır</b> (<c>mbsStrData2</c>). Numaralar ancak adla doğrulanabildiğinde
+    /// kullanılır. Gerekçe: dosya ve klasör numaraları AYRI sayaçlardır. İlk sürüm
+    /// <c>mlObjectID1</c>'i önce klasör numarası diye deniyordu; API yardımına göre o alan
+    /// DOSYA numarasıdır (klasör seçiliyse 0). 57 numaralı dosyaya sağ tıklayan kullanıcı için
+    /// 57 numaralı — ilgisiz — klasör "bulunuyor" ve sessizce o klasör taranıyordu. Belgeye göre
+    /// <c>mlObjectID2</c> klasör, <c>mlObjectID3</c> seçimin üst klasörüdür; ama saha testinde
+    /// klasör bağlam menüsünde numaranın <c>mlObjectID1</c>'de geldiği de görüldü
+    /// (docs/SPIKE-PHASE0.md madde 2). Bu yüzden hiçbir alana tek başına güvenilmiyor.
     /// </para>
     /// <para>
     /// Hiçbiri çözülemezse 0 döner ve uygulama klasör seçme penceresini açar. Explorer'ın o
@@ -305,20 +313,16 @@ public sealed class VariableStudioAddIn : IEdmAddIn5
 
         foreach (var data in commandData)
         {
-            var folderId = TryResolveFolder(vault, data.mlObjectID1);
+            AddInLog.Info($"Seçim verisi: id1={data.mlObjectID1}, id2={data.mlObjectID2}, " +
+                          $"id3={data.mlObjectID3}, ad='{data.mbsStrData1}', yol='{data.mbsStrData2}'.");
+
+            var folderId = ResolveFromPath(vault, data.mbsStrData2);
             if (folderId > 0)
             {
                 return folderId;
             }
 
-            // Bazı bağlamlarda klasör kimliği ikinci alanda geliyor.
-            folderId = TryResolveFolder(vault, data.mlObjectID2);
-            if (folderId > 0)
-            {
-                return folderId;
-            }
-
-            folderId = TryResolveParentFolderOfFile(vault, data.mlObjectID1);
+            folderId = ResolveFromVerifiedIds(vault, data);
             if (folderId > 0)
             {
                 return folderId;
@@ -329,64 +333,142 @@ public sealed class VariableStudioAddIn : IEdmAddIn5
         return 0;
     }
 
-    private static int TryResolveFolder(IEdmVault5 vault, int candidate)
+    /// <summary>Tam yoldan: önce klasör, değilse dosya + o yoldaki üst klasör.</summary>
+    private static int ResolveFromPath(IEdmVault5 vault, string? path)
     {
-        if (candidate <= 0)
+        if (string.IsNullOrWhiteSpace(path))
         {
             return 0;
         }
 
         try
         {
-            if (vault.GetObject(EdmObjectType.EdmObject_Folder, candidate) is IEdmFolder5 folder)
+            if (vault.GetFolderFromPath(path) is IEdmFolder5 folder)
             {
-                AddInLog.Info($"Seçili klasör: {folder.Name} (#{candidate}).");
-                return candidate;
+                AddInLog.Info($"Seçili klasör (yoldan): {folder.Name} (#{folder.ID}).");
+                return folder.ID;
             }
         }
         catch (COMException exception)
         {
-            AddInLog.Info($"#{candidate} klasör olarak çözülemedi (0x{exception.ErrorCode:X8}).");
+            AddInLog.Info($"Yol klasör olarak çözülemedi (0x{exception.ErrorCode:X8}).");
+        }
+
+        try
+        {
+            // Dosya birden çok klasörde paylaşılıyor olabilir; yoldan gelen üst klasör tam olarak
+            // kullanıcının baktığı klasördür (dosyanın "ilk" klasörü değil).
+            var file = vault.GetFileFromPath(path, out var parent);
+            if (file is not null && parent is not null)
+            {
+                AddInLog.Info($"Seçili dosyanın klasörü (yoldan): {parent.Name} (#{parent.ID}).");
+                return parent.ID;
+            }
+        }
+        catch (COMException exception)
+        {
+            AddInLog.Info($"Yol dosya olarak çözülemedi (0x{exception.ErrorCode:X8}).");
         }
 
         return 0;
     }
 
-    private static int TryResolveParentFolderOfFile(IEdmVault5 vault, int candidate)
+    /// <summary>
+    /// Numaralardan; ama yalnızca çözülen nesnenin ADI seçimin adıyla (<c>mbsStrData1</c>)
+    /// tutuyorsa. Ad yoksa numaraya güvenilmez.
+    /// </summary>
+    private static int ResolveFromVerifiedIds(IEdmVault5 vault, EdmCmdData data)
     {
-        if (candidate <= 0)
+        var name = data.mbsStrData1;
+        if (string.IsNullOrWhiteSpace(name))
         {
+            AddInLog.Info("Seçimin adı yok; numaralar doğrulanamadığı için kullanılmıyor.");
             return 0;
+        }
+
+        // Klasör seçimi: belgeye göre id2, sahada id1 de görüldü.
+        foreach (var candidate in new[] { data.mlObjectID2, data.mlObjectID1 })
+        {
+            if (TryGetObject(vault, EdmObjectType.EdmObject_Folder, candidate) is IEdmFolder5 folder
+                && NameMatches(folder.Name, name))
+            {
+                AddInLog.Info($"Seçili klasör (numaradan, adla doğrulandı): {folder.Name} (#{folder.ID}).");
+                return folder.ID;
+            }
+        }
+
+        // Dosya seçimi: id1 dosya, id3 üst klasör.
+        if (TryGetObject(vault, EdmObjectType.EdmObject_File, data.mlObjectID1) is IEdmFile5 file
+            && NameMatches(file.Name, name))
+        {
+            var folderId = FindFolderOfFile(file, data.mlObjectID3);
+            if (folderId > 0)
+            {
+                return folderId;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>Dosyanın klasörlerinden <paramref name="preferredFolderId"/>'yi, yoksa ilkini seçer.</summary>
+    private static int FindFolderOfFile(IEdmFile5 file, int preferredFolderId)
+    {
+        try
+        {
+            IEdmFolder5? first = null;
+            var position = file.GetFirstFolderPosition();
+            while (position is not null && !position.IsNull)
+            {
+                var folder = file.GetNextFolder(position);
+                if (folder is null)
+                {
+                    continue;
+                }
+
+                if (folder.ID == preferredFolderId)
+                {
+                    AddInLog.Info($"Seçili dosyanın klasörü: {folder.Name} (#{folder.ID}).");
+                    return folder.ID;
+                }
+
+                first ??= folder;
+            }
+
+            if (first is not null)
+            {
+                AddInLog.Info($"Seçili dosyanın klasörü (ilk klasör): {first.Name} (#{first.ID}).");
+                return first.ID;
+            }
+        }
+        catch (COMException exception)
+        {
+            AddInLog.Info($"Dosyanın klasörü okunamadı (0x{exception.ErrorCode:X8}).");
+        }
+
+        return 0;
+    }
+
+    private static object? TryGetObject(IEdmVault5 vault, EdmObjectType type, int id)
+    {
+        if (id <= 0)
+        {
+            return null;
         }
 
         try
         {
-            if (vault.GetObject(EdmObjectType.EdmObject_File, candidate) is not IEdmFile5 file)
-            {
-                return 0;
-            }
-
-            var position = file.GetFirstFolderPosition();
-            if (position is null || position.IsNull)
-            {
-                return 0;
-            }
-
-            var folder = file.GetNextFolder(position);
-            if (folder is null)
-            {
-                return 0;
-            }
-
-            AddInLog.Info($"Seçili dosyanın klasörü kullanılıyor: {folder.Name} (#{folder.ID}).");
-            return folder.ID;
+            return vault.GetObject(type, id);
         }
         catch (COMException exception)
         {
-            AddInLog.Info($"#{candidate} dosya olarak çözülemedi (0x{exception.ErrorCode:X8}).");
-            return 0;
+            AddInLog.Info($"#{id} {type} olarak çözülemedi (0x{exception.ErrorCode:X8}).");
+            return null;
         }
     }
+
+    private static bool NameMatches(string? actual, string expected) =>
+        string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private static void ShowMessage(EdmCmd command, string message)
     {
